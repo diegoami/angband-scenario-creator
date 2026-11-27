@@ -87,6 +87,7 @@ is the worked example (`saveplay.c`, `mode_live()`).
 ```c
 /* after savefile_load(), on_new_level(), borg_init(),
  * borg_update() and borg_update_entrypoint(true) */
+process_pref_file("pref.prf", false, false); /* digit keymaps: walking */
 cmd_init();                   /* key-to-command table, else no key maps */
 textui_input_init();          /* input hooks */
 cmd_get_hook = textui_get_cmd;
@@ -104,8 +105,10 @@ while (!player->is_dead && player->upkeep->playing
   decision makes timed damage ten times too slow.
 - Without `cmd_init()` the game turn never advances: the Borg's keys
   map to no command and `run_game_loop()` returns at once.
-- Bound the loop by game `turn`, not command count: the Borg spends
-  tens of thousands of zero-energy commands in a few hundred turns.
+- Without `pref.prf` the digit keys map to no walk command: the Borg
+  attacks (through `+`) but cannot walk, and spins on zero-energy
+  commands while it "flows" toward a target. Bound the loop by game
+  `turn` as well as by command count.
 - Print messages from an `EVENT_MESSAGE` handler; the message buffer
   wraps. `borg_note()` signals with a NULL text after `message_add()`,
   so read `message_str(0)` when the text is NULL.
