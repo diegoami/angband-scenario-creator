@@ -76,6 +76,45 @@ The fixture observers check specific choices or memory updates. Live play
 adds normal scheduling and may take a different sequence of turns. See each
 scenario's notes for the required position and observation sequence.
 
+## Play the real game loop in an observer
+
+A decision observer replays one Borg choice. To show what that choice
+costs — a death, a lift-off — let the observer play: install the Borg
+as autoplay does and drive the game's own command loop, the inner loop
+of `play_game()` in `ui-game.c`. `recallpoison-661` mode `live-cure`
+is the worked example (`saveplay.c`, `mode_live()`).
+
+```c
+/* after savefile_load(), on_new_level(), borg_init(),
+ * borg_update() and borg_update_entrypoint(true) */
+cmd_init();                   /* key-to-command table, else no key maps */
+textui_input_init();          /* input hooks */
+cmd_get_hook = textui_get_cmd;
+player->upkeep->playing = true;
+while (!player->is_dead && player->upkeep->playing
+       && player->depth == start_depth && turn < LIMIT) {
+    cmd_get_hook(CTX_GAME);   /* the Borg answers through inkey_hack */
+    run_game_loop();          /* monsters, process_world every 10 ticks */
+}
+```
+
+- Do not hand-roll the world. One player turn is about 10 game ticks
+  and `process_world()` (poison, regeneration, timed effects, Recall)
+  runs once per 10 ticks; a loop that calls it every tenth *player*
+  decision makes timed damage ten times too slow.
+- Without `cmd_init()` the game turn never advances: the Borg's keys
+  map to no command and `run_game_loop()` returns at once.
+- Bound the loop by game `turn`, not command count: the Borg spends
+  tens of thousands of zero-energy commands in a few hundred turns.
+- Print messages from an `EVENT_MESSAGE` handler; the message buffer
+  wraps. `borg_note()` signals with a NULL text after `message_add()`,
+  so read `message_str(0)` when the text is NULL.
+- Nothing staged after load: anything the decision needs (a flee goal,
+  a threat) must arise from the save itself. The arrival
+  `borg_update()` resets goals, so a staged goal does not survive.
+- Seed with `Rand_state_init()` before the loop; check determinism by
+  running each build twice and comparing logs byte for byte.
+
 ## Author a scenario
 
 1. Start with a tracker issue and choose exact C commits for the base and
