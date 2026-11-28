@@ -128,6 +128,42 @@ while (!player->is_dead && player->upkeep->playing
 - Seed with `Rand_state_init()` before the loop; check determinism by
   running each build twice and comparing logs byte for byte.
 
+## Record a Borg game in the real game
+
+`record` builds the pinned revision with
+[angband-recorder](https://github.com/diegoami/angband-recorder)'s hook
+patch (under `OUT/recording/`), loads a fresh copy of a case's save in
+the real `angband` binary on the test frontend, starts the Borg and
+records the screens (`frames.jsonl`), messages and Borg notes
+(`messages.jsonl`) and keys (`inputs.jsonl`):
+
+```sh
+python3 scenario.py record ../angband-scenarios/out/killpower-662-final base play-cross \
+  --repo ../neo-angband-tracker --recorder ../angband-recorder
+../angband-recorder/target/release/angband-recorder view TAKE/rec FRAME
+```
+
+- **The save carries the RNG state.** A game loaded from a save plays
+  the same way every time, and not the way an observer that seeds its
+  own loop plays it. To record a given outcome in the real game,
+  reseed in the generator just before saving and sweep that seed
+  (`killpower-662` mode `play-cross`, `KP_SAVE_SEED`). Retrying takes
+  of one save does not help: every take is the same game.
+- The scripted keys (`RECORD_KEYS`): one key for the splash, `down` and
+  `enter` to pick the save (entry 0 is "New game"), two Escapes, Ctrl+Z,
+  `enter` for each of the two `-more-` warnings, `y`, then `z`.
+- The test frontend reads one stdin line per input poll. The Borg polls
+  for a keypress between moves, so the keys are followed by `noop`
+  lines; a real key would stop the Borg, and end-of-input hangs the
+  game.
+- A take stops when a message matches `--until` (default: death or the
+  Recall lift-off). Angband catches SIGTERM, so the take runs in its own
+  process group and the group is killed; a stopped take can be viewed
+  but not `replay --verify`'d.
+- The recorder patch targets 4.2.6 and applies cleanly to current
+  master. Configure in a fresh build directory: a CMake tree that has
+  been moved compiles `main.c` with an empty module list.
+
 ## Author a scenario
 
 1. Start with a tracker issue and choose exact C commits for the base and

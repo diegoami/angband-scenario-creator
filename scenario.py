@@ -8,9 +8,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -235,6 +237,117 @@ def play(args):
     return subprocess.run(command, cwd=game, check=False).returncode
 
 
+# Test-frontend keys from the start screen into a running Borg: dismiss the
+# splash, pick the save (entry 0 is "New game"), clear messages, Ctrl+Z,
+# two -more- warnings, confirm, then "z" at the Borg command prompt.
+RECORD_KEYS = ["space", "down", "enter", "C-[", "C-[", "C-z", "enter", "enter", "y", "z"]
+
+
+def build_recording_game(repo, commit, label, out, recorder, jobs):
+    root = out / "recording"
+    source = root / "sources" / label
+    build = root / "builds" / label
+    game = build / "game"
+    if (game / "angband").is_file():
+        return game
+    patches = sorted((recorder / "patches").glob("*.patch"))
+    if len(patches) != 1:
+        raise ValueError(f"expected one hook patch in {recorder / 'patches'}")
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(source, ignore_errors=True)
+    shutil.rmtree(build, ignore_errors=True)
+    source.parent.mkdir(parents=True, exist_ok=True)
+    export_source(repo, commit, source)
+    (source / "version").write_text(f"-g{commit[:12]}")
+    logged(["patch", "-p1", "-i", str(patches[0])], root / "logs" / f"patch-{label}.log", cwd=source)
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(source.parent))
+    print(f"Building {label} at {commit} with the recorder", flush=True)
+    logged(
+        ["cmake", "-S", str(source), "-B", str(build), "-DSUPPORT_BORG=ON",
+         "-DSUPPORT_TEST_FRONTEND=ON", "-DSUPPORT_BORG_RECORDING=ON",
+         f"-DANGBAND_RECORDER_DIR={recorder}", "-DCMAKE_BUILD_TYPE=Debug"],
+        root / "logs" / f"configure-{label}.log", env=env, lock=True,
+    )
+    logged(
+        ["cmake", "--build", str(build), "--parallel", str(jobs), "--target",
+         "OurExecutable", "TransferLib"],
+        root / "logs" / f"build-{label}.log", env=env, lock=True,
+    )
+    return game
+
+
+def recorded_text(rec):
+    path = rec / "messages.jsonl"
+    if not path.is_file():
+        return ""
+    lines = []
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            lines.append(json.loads(line)["text"])
+        except (ValueError, KeyError):
+            pass
+    return "\n".join(lines)
+
+
+def record(args):
+    out = args.out.resolve()
+    recorder = args.recorder.resolve()
+    result = json.loads((out / "result.json").read_text())
+    if args.build not in result["builds"] or args.case not in result["saves"]:
+        raise ValueError(f"unknown build or case. See {out / 'result.json'}")
+    save = result["saves"][args.case]
+    original = out / "generated" / "save" / save["filename"]
+    config = out / "generated" / "borg.txt"
+    if sha256(original) != save["sha256"] or sha256(config) != result["borg_config_sha256"]:
+        raise ValueError("save or Borg config differs from the run receipt")
+    cli = recorder / "target" / "release" / "angband-recorder"
+    if not cli.is_file():
+        subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path",
+                        str(recorder / "Cargo.toml")], check=True)
+    game = build_recording_game(args.repo.resolve(), result["builds"][args.build], args.build,
+                                out, recorder, args.jobs)
+    until = re.compile(args.until)
+    want = re.compile(args.want) if args.want else None
+    takes = out / "recording" / "takes"
+    takes.mkdir(parents=True, exist_ok=True)
+    for attempt in range(1, args.tries + 1):
+        session = Path(tempfile.mkdtemp(prefix=f"{args.build}-{args.case}-", dir=takes))
+        profile = new_profile(session / "profile", config.read_bytes())
+        shutil.copyfile(original, profile / "save" / save["filename"])
+        keys = session / "keys.txt"
+        # The Borg polls for a keypress between moves and each poll reads
+        # one line, so noop lines keep stdin open without stopping it.
+        keys.write_text("".join(f"key {k}\n" for k in RECORD_KEYS) + "noop\n" * args.noops)
+        rec = session / "rec"
+        command = [str(cli), "record", str(rec), "--", "./angband", "-mtest", "-c",
+                   f"-duser={profile}", f"-dsave={profile / 'save'}",
+                   f"-dscores={session / 'scores'}", f"-darchive={session / 'archive'}",
+                   f"-dpanic={session / 'panic'}"]
+        with keys.open() as stdin, (session / "game.log").open("w") as log:
+            # Own process group: Angband catches SIGTERM, and the game
+            # outlives the recorder unless the whole group is killed.
+            take = subprocess.Popen(command, cwd=game, stdin=stdin, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            deadline = time.monotonic() + args.timeout
+            while take.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.5)
+                if until.search(recorded_text(rec)):
+                    time.sleep(1)
+                    break
+            if take.poll() is None:
+                os.killpg(take.pid, signal.SIGKILL)
+                take.wait()
+        frames_file = rec / "frames.jsonl"
+        frames = len(frames_file.read_text().splitlines()) if frames_file.is_file() else 0
+        hit = bool(want.search(recorded_text(rec))) if want else True
+        print(f"take {attempt}: {frames} frames, {'wanted' if hit else 'other'} outcome: {rec}",
+              flush=True)
+        if hit:
+            print(f"{shlex.quote(str(cli))} view {shlex.quote(str(rec))} {frames}")
+            return 0
+    return 1
+
+
 def positive_int(value):
     number = int(value)
     if number < 1:
@@ -259,6 +372,21 @@ def main():
     launch.add_argument("case")
     launch.add_argument("--frontend", choices=("x11", "gcu", "test"))
     launch.set_defaults(action=play)
+
+    take = sub.add_parser("record", help="record a Borg game of a generated save with angband-recorder")
+    take.add_argument("out", type=Path, help="output directory from run")
+    take.add_argument("build")
+    take.add_argument("case")
+    take.add_argument("--repo", type=Path, required=True, help="Angband Git clone with the pinned objects")
+    take.add_argument("--recorder", type=Path, required=True, help="angband-recorder checkout")
+    take.add_argument("--until", default=r"You die\.|You feel yourself yanked",
+                      help="stop a take once a recorded message matches (regex)")
+    take.add_argument("--want", help="retry until a take's messages match (regex)")
+    take.add_argument("--tries", type=positive_int, default=1)
+    take.add_argument("--timeout", type=positive_int, default=120, help="seconds per take")
+    take.add_argument("--noops", type=positive_int, default=300000)
+    take.add_argument("--jobs", type=positive_int, default=2)
+    take.set_defaults(action=record)
     args = parser.parse_args()
     try:
         return args.action(args)
