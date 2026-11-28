@@ -62,6 +62,16 @@ Dismiss the startup banner, press **Ctrl+Z**, confirm the Borg warning if
 prompted, then press **z** for autoplay or **x** and enter a count for
 single-stepping. On XWayland or WSLg, prefix the command with
 `ANGBAND_X11_FONT=fixed` if the default bitmap font is unavailable.
+On WSLg the X server only knows its built-in fonts; with `xfonts-base`
+installed in the distro, give it the distro's bitmap fonts instead and
+the defaults (`10x20`, `9x15`, `7x13`) work:
+
+```sh
+xset +fp /mnt/wslg/distro/usr/share/fonts/X11/misc && xset fp rehash
+```
+
+The setting lasts until WSL restarts; put the line in `~/.bashrc` to
+keep it.
 
 For a scripted startup, pass `--frontend test`. Angband's test frontend
 clears the `-u` selection, so the script dismisses the banner and selects
